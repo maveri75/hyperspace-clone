@@ -1,9 +1,10 @@
 """Autonomous research agent that runs experiments and shares results."""
 
-import asyncio
 import logging
 from typing import AsyncIterator, Optional
 from datetime import datetime
+
+import trio
 
 from hyperspace.protocol import AgentCapabilities, ExperimentResult, NetworkMessage
 from hyperspace.experiments import ExperimentRunner, ExperimentConfig
@@ -97,7 +98,7 @@ class ResearchAgent:
             yield result
             
             # Wait before next experiment
-            await asyncio.sleep(self.experiment_interval)
+            await trio.sleep(self.experiment_interval)
     
     def _select_experiment(self) -> ExperimentConfig:
         """Select the next experiment to run."""

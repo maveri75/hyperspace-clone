@@ -1,10 +1,11 @@
 """CLI entry point for Hyperspace."""
 
+import asyncio
 import logging
 import sys
+import signal
 
 import click
-import trio
 
 from hyperspace import __version__
 from hyperspace.node import HyperspaceNode
@@ -44,9 +45,9 @@ def start(
 ):
     """Start a Hyperspace node."""
     if bootstrap:
-        trio.run(run_bootstrap_node, port)
+        asyncio.run(run_bootstrap_node(port))
     elif agent and research:
-        trio.run(run_research_agent, port, list(bootstrap_addr), max_experiments, interval)
+        asyncio.run(run_research_agent(port, list(bootstrap_addr), max_experiments, interval))
     else:
         click.echo("Error: Must specify --bootstrap OR (--agent AND --research)")
         sys.exit(1)
@@ -63,9 +64,20 @@ async def run_bootstrap_node(port: int) -> None:
     click.echo(f"\nBootstrap node running!")
     click.echo(f"Multiaddr: {addr}")
     click.echo("\nUse this address with --bootstrap-addr to connect agents.\n")
+    click.echo("Press Ctrl+C to stop.\n")
     
     # Run until cancelled
-    await trio.sleep_forever()
+    shutdown = asyncio.Event()
+    
+    def handle_signal():
+        click.echo("\nShutting down...")
+        shutdown.set()
+    
+    signal.signal(signal.SIGINT, lambda s, f: handle_signal())
+    signal.signal(signal.SIGTERM, lambda s, f: handle_signal())
+    
+    await shutdown.wait()
+    await node.stop()
 
 
 async def run_research_agent(
@@ -85,6 +97,7 @@ async def run_research_agent(
     click.echo(f"Agent ID: {capabilities.agent_id}")
     click.echo(f"Hardware: {'GPU' if capabilities.has_gpu else 'CPU'}-only")
     click.echo(f"Peer ID: {node.get_peer_id()}")
+    click.echo(f"Listening on: {node.get_multiaddr()}")
     
     agent = ResearchAgent(
         capabilities=capabilities,
@@ -95,15 +108,32 @@ async def run_research_agent(
     
     await node.subscribe("hyperspace/results", agent.handle_network_result)
     
-    click.echo(f"\nRunning experiments (max {max_experiments})...\n")
+    click.echo(f"\nRunning experiments (max {max_experiments})...")
+    click.echo("Press Ctrl+C to stop.\n")
     
-    async for result in agent.run_loop():
-        status = "IMPROVEMENT!" if result.improvement > 0 else ""
-        click.echo(
-            f"  [{agent._experiment_count}/{max_experiments}] "
-            f"{result.experiment_type}: {result.metric_value:.4f} "
-            f"(improvement: {result.improvement:+.4f}) {status}"
-        )
+    shutdown = asyncio.Event()
+    
+    def handle_signal():
+        click.echo("\nStopping agent...")
+        agent.stop()
+        shutdown.set()
+    
+    signal.signal(signal.SIGINT, lambda s, f: handle_signal())
+    signal.signal(signal.SIGTERM, lambda s, f: handle_signal())
+    
+    try:
+        async for result in agent.run_loop():
+            status = "IMPROVEMENT!" if result.improvement > 0 else ""
+            click.echo(
+                f"  [{agent._experiment_count}/{max_experiments}] "
+                f"{result.experiment_type}: {result.metric_value:.4f} "
+                f"(improvement: {result.improvement:+.4f}) {status}"
+            )
+            
+            if shutdown.is_set():
+                break
+    except Exception as e:
+        logger.error(f"Agent error: {e}")
     
     stats = agent.get_stats()
     click.echo(f"\nAgent finished:")

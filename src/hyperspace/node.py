@@ -1,29 +1,19 @@
-"""libp2p node with GossipSub for P2P messaging."""
+"""Simple TCP-based P2P node for distributed messaging."""
 
+import asyncio
+import json
 import logging
-from typing import Callable, Optional, Awaitable, List
-
-import trio
-from libp2p import new_host
-from libp2p.pubsub.gossipsub import GossipSub, Pubsub
-from libp2p.peer.peerinfo import info_from_p2p_addr
-from multiaddr import Multiaddr
-
-from hyperspace.protocol import NetworkMessage
+from typing import Callable, Optional, Awaitable, List, Set
+import uuid
 
 logger = logging.getLogger(__name__)
 
 
-class HyperspaceNode:
+class SimpleP2PNode:
     """
-    A libp2p node with GossipSub for distributed messaging.
+    Simple TCP-based P2P node with broadcast messaging.
     
-    Usage:
-        node = HyperspaceNode(port=4001)
-        await node.start()
-        await node.subscribe("topic", handler)
-        await node.publish("topic", message)
-        await node.stop()
+    Not as sophisticated as libp2p but reliable for demos.
     """
     
     def __init__(
@@ -33,88 +23,140 @@ class HyperspaceNode:
     ):
         self.port = port
         self.bootstrap_peers = bootstrap_peers or []
-        self._host = None
-        self._pubsub: Optional[Pubsub] = None
-        self._gossipsub: Optional[GossipSub] = None
+        self._server = None
         self._running = False
         self._subscriptions: dict = {}
+        self._peers: Set[tuple] = set()  # (host, port)
+        self._peer_id = f"Qm{uuid.uuid4().hex[:44]}"
+        self._actual_port = 0
     
     async def start(self) -> None:
-        """Start the libp2p node."""
-        self._host = new_host()
-        
-        listen_addr = f"/ip4/0.0.0.0/tcp/{self.port}"
-        await self._host.get_network().listen(listen_addr)
-        
-        self._gossipsub = GossipSub(
-            "hyperspace-gossip/1.0.0",
-            self._host,
-            degree=6,
-            degree_low=4,
-            degree_high=12,
+        """Start the TCP server."""
+        self._server = await asyncio.start_server(
+            self._handle_connection,
+            "0.0.0.0",
+            self.port,
         )
-        self._pubsub = Pubsub(self._host, self._gossipsub)
+        self._actual_port = self._server.sockets[0].getsockname()[1]
+        self._running = True
         
+        # Connect to bootstrap peers
         for peer_addr in self.bootstrap_peers:
             try:
-                maddr = Multiaddr(peer_addr)
-                peer_info = info_from_p2p_addr(maddr)
-                await self._host.connect(peer_info)
-                logger.info(f"Connected to bootstrap peer: {peer_addr}")
+                # Parse peer address: /ip4/HOST/tcp/PORT/p2p/ID
+                parts = peer_addr.split("/")
+                host = parts[2]
+                port = int(parts[4])
+                await self._connect_to_peer(host, port)
+                logger.info(f"Connected to bootstrap peer: {host}:{port}")
             except Exception as e:
                 logger.warning(f"Failed to connect to {peer_addr}: {e}")
         
-        self._running = True
-        logger.info(f"Node started on port {self.port}")
+        logger.info(f"Node started on port {self._actual_port}")
     
     async def stop(self) -> None:
         """Stop the node."""
-        if self._host:
-            await self._host.close()
         self._running = False
+        if self._server:
+            self._server.close()
+            await self._server.wait_closed()
         logger.info("Node stopped")
     
     def is_running(self) -> bool:
         return self._running
     
-    def get_peer_id(self) -> Optional[str]:
-        if self._host:
-            return str(self._host.get_id())
-        return None
+    def get_peer_id(self) -> str:
+        return self._peer_id
     
-    def get_multiaddr(self) -> Optional[str]:
-        if not self._host:
-            return None
-        peer_id = self.get_peer_id()
-        addrs = self._host.get_addrs()
-        if addrs:
-            return f"{addrs[0]}/p2p/{peer_id}"
-        return None
+    def get_multiaddr(self) -> str:
+        import socket
+        hostname = socket.gethostname()
+        try:
+            ip = socket.gethostbyname(hostname)
+        except:
+            ip = "127.0.0.1"
+        return f"/ip4/{ip}/tcp/{self._actual_port}/p2p/{self._peer_id}"
+    
+    async def _handle_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """Handle incoming connection."""
+        addr = writer.get_extra_info('peername')
+        logger.debug(f"Connection from {addr}")
+        
+        try:
+            while self._running:
+                data = await reader.readline()
+                if not data:
+                    break
+                
+                try:
+                    msg = json.loads(data.decode().strip())
+                    topic = msg.get("topic")
+                    payload = msg.get("payload", b"")
+                    
+                    if topic and topic in self._subscriptions:
+                        for handler in self._subscriptions[topic]:
+                            try:
+                                if isinstance(payload, str):
+                                    await handler(payload.encode())
+                                else:
+                                    await handler(json.dumps(payload).encode())
+                            except Exception as e:
+                                logger.error(f"Handler error: {e}")
+                except json.JSONDecodeError:
+                    pass
+        except asyncio.CancelledError:
+            pass
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    
+    async def _connect_to_peer(self, host: str, port: int) -> None:
+        """Connect to a peer."""
+        try:
+            reader, writer = await asyncio.open_connection(host, port)
+            self._peers.add((host, port))
+            # Keep connection for sending
+            self._peer_writers = getattr(self, '_peer_writers', {})
+            self._peer_writers[(host, port)] = writer
+        except Exception as e:
+            logger.warning(f"Failed to connect to {host}:{port}: {e}")
     
     async def subscribe(
         self,
         topic: str,
         handler: Callable[[bytes], Awaitable[None]],
     ) -> None:
+        """Subscribe to a topic."""
         if topic not in self._subscriptions:
             self._subscriptions[topic] = []
         self._subscriptions[topic].append(handler)
-        
-        async def topic_handler(msg):
-            for h in self._subscriptions.get(topic, []):
-                try:
-                    await h(msg.data)
-                except Exception as e:
-                    logger.error(f"Handler error: {e}")
-        
-        await self._pubsub.subscribe(topic, topic_handler)
         logger.info(f"Subscribed to topic: {topic}")
     
     async def publish(self, topic: str, data: bytes) -> None:
-        if not self._pubsub:
-            raise RuntimeError("Node not started")
-        await self._pubsub.publish(topic, data)
+        """Publish a message to all connected peers."""
+        msg = json.dumps({
+            "topic": topic,
+            "payload": data.decode() if isinstance(data, bytes) else data
+        }) + "\n"
+        
+        # Broadcast to all connected peers
+        for addr, writer in list(getattr(self, '_peer_writers', {}).items()):
+            try:
+                writer.write(msg.encode())
+                await writer.drain()
+            except Exception as e:
+                logger.warning(f"Failed to send to {addr}: {e}")
+        
         logger.debug(f"Published to {topic}: {len(data)} bytes")
     
-    async def publish_message(self, topic: str, message: NetworkMessage) -> None:
-        await self.publish(topic, message.to_json().encode())
+    async def publish_message(self, topic: str, message) -> None:
+        """Publish a NetworkMessage to a topic."""
+        await self.publish(topic, message.to_json())
+
+
+# Alias for compatibility
+HyperspaceNode = SimpleP2PNode
